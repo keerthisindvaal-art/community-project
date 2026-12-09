@@ -14,11 +14,13 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline, make_union
 from sklearn.preprocessing import StandardScaler
 
+ON_VERCEL = bool(os.environ.get("VERCEL"))
 app = Flask(__name__)
 app.config.update(SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
                   SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
-                  SESSION_COOKIE_SECURE=os.environ.get("PROD") == "1", MAX_CONTENT_LENGTH=64 * 1024)
-DB = os.environ.get("DB_PATH", "scamshield.db")
+                  SESSION_COOKIE_SECURE=(os.environ.get("PROD") == "1" or ON_VERCEL), MAX_CONTENT_LENGTH=64 * 1024)
+# Vercel's deployment filesystem is read-only except /tmp
+DB = os.environ.get("DB_PATH") or ("/tmp/scamshield.db" if ON_VERCEL else "scamshield.db")
 
 # ---------------------------------------------------------------- database
 def db():
@@ -190,6 +192,9 @@ def auth(fn):
 def hdr(r):
     r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
         "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:"})
+    # Never let the browser, bfcache or a CDN reuse a stale page/auth state (prevents a cached dashboard
+    # being shown after logout or when the session has expired).
+    if request.endpoint != "static": r.headers["Cache-Control"] = "no-store"
     return r
 def body(): return request.get_json(silent=True) or {}
 
@@ -303,10 +308,17 @@ def chat():
 @app.get("/")
 def index(): return Response(PAGE, mimetype="text/html")
 
+# Direct URL access / refresh on any non-API path serves the same app shell (the auth gate in the
+# page decides login vs dashboard). Unknown /api/* paths still return a JSON 404.
+@app.get("/<path:p>")
+def spa(p):
+    if p == "api" or p.startswith("api/"): return jsonify(error="Not found"), 404
+    return Response(PAGE, mimetype="text/html")
+
 PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>SCAMSHIELD AI</title>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Inter:wght@400;500&family=JetBrains+Mono:wght@400;500&family=Orbitron:wght@500;700&family=Share+Tech+Mono&display=swap" rel=stylesheet>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <style>
 :root{--bg:#070707;--p:#0e0e0e;--p2:#161616;--ln:#262626;--tx:#f4f4f4;--mu:#8c8c8c;--ac:#ff3d1f;--ok:#3ddc84;--wa:#ffb020;--ease:cubic-bezier(.2,.7,.1,1)}
 *{box-sizing:border-box}
@@ -365,8 +377,21 @@ td.tr{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .view{display:none}.view.on{display:block}
 .err{color:var(--ac);min-height:20px}
 
-/* login overlay: fully visible by default, no entrance animation */
-#auth[hidden]{display:none}
+/* ---- auth gate: exactly one of loading / guest / authed is ever visible ----
+   body[data-s] starts as "loading" in the HTML itself, so the very first paint is the loading
+   screen. The dashboard (.app) is not displayed at all until the session is verified. */
+body[data-s=loading] .app,body[data-s=guest] .app{display:none}
+body[data-s=loading] #auth,body[data-s=authed] #auth{display:none}
+body:not([data-s=loading]) #boot{display:none}
+#boot{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;
+background:radial-gradient(700px 420px at 50% 0,#ff3d1f26,transparent 70%),#050505}
+#boot .lg{font-size:22px;padding:0;letter-spacing:.06em}
+#boot .ld{width:170px;height:2px;background:var(--ln);overflow:hidden;position:relative}
+#boot .ld::after{content:"";position:absolute;left:0;top:0;bottom:0;width:40%;background:var(--ac);animation:ld 1.1s var(--ease) infinite}
+@keyframes ld{from{transform:translateX(-100%)}to{transform:translateX(260%)}}
+#boot small{font:11px 'JetBrains Mono',monospace;color:var(--mu);letter-spacing:.14em;text-transform:uppercase}
+
+/* login overlay */
 #auth{--pk:#ff3d1f;--cy:#e8e8e8;--yl:#ffb020;position:fixed;inset:0;z-index:9;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;font-family:'Share Tech Mono',monospace;
 background:radial-gradient(700px 420px at 50% 0,#ff3d1f26,transparent 70%),#050505}
 #auth .card{width:min(440px,100%);display:grid;gap:14px;padding:34px 30px;border:1px solid var(--pk);border-radius:0;background:#0a0a0a;margin:auto}
@@ -519,9 +544,10 @@ background:radial-gradient(700px 420px at 50% 0,#ff3d1f26,transparent 70%),#0505
   nav button:hover{padding-left:12px;background:none;color:var(--mu)}
   nav button.on:hover{background:var(--ac);color:#000}
 }
-</style></head><body>
+</style></head><body data-s=loading>
 <div id=glow></div>
-<div id=auth hidden><div class=card><div class=lg><i></i><span>SCAMSHIELD AI</span></div><div class=tag><span>// threat defense grid</span><b>● ONLINE</b></div><h3 id=at>&gt; AUTHENTICATE TO ENTER</h3><input id=an placeholder="Full name" hidden autocomplete=name>
+<div id=boot role=status aria-live=polite><div class=lg><i></i><span>SCAMSHIELD AI</span></div><div class=ld></div><small>Verifying session...</small></div>
+<div id=auth><div class=card><div class=lg><i></i><span>SCAMSHIELD AI</span></div><div class=tag><span>// threat defense grid</span><b>● ONLINE</b></div><h3 id=at>&gt; AUTHENTICATE TO ENTER</h3><input id=an placeholder="Full name" hidden autocomplete=name>
 <input id=ae type=email placeholder=Email autocomplete=email><input id=ap type=password placeholder="Password (8+ chars, letters and numbers)" autocomplete=current-password>
 <div class=err id=aerr></div><button class=btn id=ago>JACK IN</button><button class=ghost id=asw>Create an account</button></div></div>
 <div class=app><aside><div class=lg><i></i>SCAMSHIELD</div><nav id=nav>
@@ -566,8 +592,15 @@ background:radial-gradient(700px 420px at 50% 0,#ff3d1f26,transparent 70%),#0505
 const $=s=>document.querySelector(s),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let csrf='',charts={},msgs=[],reg=false;const COL={SAFE:'#3ddc84',SUSPICIOUS:'#ffb020',PHISHING:'#ff3d1f'};
 const REDUCE=matchMedia('(prefers-reduced-motion: reduce)').matches;
-async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json','X-CSRF':csrf},body:b?JSON.stringify(b):undefined});
- const d=await r.json().catch(()=>({error:'Server error'}));if(r.status===401&&p!=='login')showAuth();if(!r.ok)throw new Error(d.error||'Request failed');return d}
+
+/* Auth gate: the single source of truth for which screen is visible.
+   'loading' (initial, set in the HTML) -> 'guest' (login) or 'authed' (dashboard). */
+function setState(s){document.body.dataset.s=s}
+function showAuth(){setState('guest')}
+
+async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF':csrf},body:b?JSON.stringify(b):undefined});
+ const d=await r.json().catch(()=>({error:'Server error'}));if(r.status===401&&p!=='login')showAuth();
+ if(!r.ok){const e=new Error(d.error||'Request failed');e.status=r.status;throw e}return d}
 
 /* ticker, glow, count-up */
 const TICK=['PHISHING','SMISHING','VISHING','QUISHING','BEC FRAUD','CREDENTIAL HARVESTING','ADVANCE-FEE SCAMS','OTP THEFT','FAKE DELIVERY','MALWARE LINKS'];
@@ -597,7 +630,7 @@ function go(v){document.querySelector(`nav button[data-v=${v}]`).click()}
 document.addEventListener('click',e=>{const g=e.target.closest('[data-go]');if(g)go(g.dataset.go)});
 $('#nav').onclick=e=>{const v=e.target.dataset.v;if(!v)return;document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b===e.target));
  e.target.scrollIntoView({behavior:REDUCE?'auto':'smooth',block:'nearest',inline:'center'});
- document.querySelectorAll('.view').forEach(s=>s.classList.toggle('on',s.id==='v-'+v));if(v==='dash')dash();if(v==='hist')hist();window.scrollTo({top:0,behavior:'auto'})};
+ document.querySelectorAll('.view').forEach(s=>s.classList.toggle('on',s.id==='v-'+v));if(v==='dash')dash().catch(()=>{});if(v==='hist')hist().catch(()=>{});window.scrollTo({top:0,behavior:'auto'})};
 function tbl(rows){return rows.length?`<div class=tbl-wrap><table><tr><th>Type</th><th>Content</th><th>Verdict</th><th>Risk</th><th>When</th><th></th></tr>${rows.map(r=>`<tr><td>${r.kind.toUpperCase()}</td><td class=tr>${esc(r.input)}</td><td><span class="pill ${r.verdict}">${r.verdict}</span></td><td>${r.score}%</td><td class="sm mu">${esc(r.created)}</td><td><button class=ghost onclick="dl(${r.id})">Report</button></td></tr>`).join('')}</table></div>`:'<p class=mu>No scans yet. Run your first scan from the sidebar.</p>'}
 function tick(){$('#clock').textContent=new Date().toLocaleTimeString([],{hour12:false})}
 setInterval(tick,1000);tick();
@@ -694,8 +727,10 @@ function buildCharts(s,days){
     datasets:[{data:[s.safe,s.suspicious,s.phishing],backgroundColor:['#3ddc84','#ffb020','#ff3d1f'],borderWidth:0}]},
     options:{maintainAspectRatio:false,responsive:true,cutout:'68%',animation:{duration:900},plugins:{legend:{position:phone?'right':'bottom',labels:{boxWidth:10,font:{size:phone?10:12}}}}}});
 }
-async function dash(){
-  const [s,h]=await Promise.all([api('stats'),api('history')]);
+/* Dashboard is split into fetch (can run while the loading screen is still up) and render
+   (runs only once the dashboard is visible, so Three.js/Chart.js can measure real sizes). */
+async function loadDash(){const [s,h]=await Promise.all([api('stats'),api('history')]);return{s,h}}
+function renderDash({s,h}){
   const t=s.total||0, pct=n=>t?Math.round(n/t*100):0;
   countTo('k1',t);countTo('k2',s.phishing);countTo('k3',s.safe);countTo('k4',s.suspicious);
   $('#b1').style.width='100%';$('#b2').style.width=pct(s.phishing)+'%';$('#b3').style.width=pct(s.safe)+'%';$('#b4').style.width=pct(s.suspicious)+'%';
@@ -708,32 +743,48 @@ async function dash(){
   initThree();
   if(T3.ready){buildBars(s.days);buildDonut(s);buildGauge(risk)}
 }
+async function dash(){renderDash(await loadDash())}
 async function hist(){$('#histbox').innerHTML=tbl(await api('history'))}
 function addm(t,c){const d=document.createElement('div');d.className='m '+c;d.textContent=t;$('#chat').append(d);$('#chat').scrollTop=1e9}
 async function send(){const t=$('#ci').value.trim();if(!t)return;$('#ci').value='';addm(t,'u');msgs.push({role:'user',content:t});
  try{const r=await api('chat','POST',{messages:msgs});msgs.push({role:'assistant',content:r.reply});addm(r.reply,'a')}catch(x){addm(x.message,'a')}}
 $('#cs').onclick=send;$('#ci').onkeydown=e=>{if(e.key==='Enter')send()};
-function showAuth(){$('#auth').hidden=false}
 $('#asw').onclick=()=>{reg=!reg;$('#an').hidden=!reg;$('#ago').textContent=reg?'JACK IN: CREATE':'JACK IN';$('#asw').textContent=reg?'I already have an account':'Create an account';$('#at').textContent=reg?'> REGISTER NEW OPERATOR':'> AUTHENTICATE TO ENTER'};
-$('#ago').onclick=async()=>{$('#aerr').textContent='';try{const r=await api(reg?'register':'login','POST',{name:$('#an').value,email:$('#ae').value,password:$('#ap').value});csrf=r.csrf;boot()}catch(x){$('#aerr').textContent=x.message}};
+$('#ago').onclick=async()=>{$('#aerr').textContent='';const b=$('#ago');b.disabled=true;
+ try{const r=await api(reg?'register':'login','POST',{name:$('#an').value,email:$('#ae').value,password:$('#ap').value});csrf=r.csrf;$('#ap').value='';await boot()}
+ catch(x){$('#aerr').textContent=x.message}b.disabled=false};
 $('#ap').onkeydown=e=>{if(e.key==='Enter')$('#ago').click()};
-$('#out').onclick=async()=>{await api('logout','POST');location.reload()};
+/* Logout: end the server session, then replace the page with a clean load of "/".
+   That load goes through the loading screen and lands on login (no dashboard, no stale JS state). */
+$('#out').onclick=async()=>{try{await api('logout','POST')}catch(x){}location.replace('/')};
+/* If the browser restores this page from the back/forward cache (e.g. Back after logout), re-verify. */
+addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 let _rz;addEventListener('resize',()=>{clearTimeout(_rz);_rz=setTimeout(()=>Object.values(charts).forEach(c=>c.resize()),150)});
+
+/* Boot: verify the session FIRST, with the loading screen up. Only then reveal login or dashboard.
+   The dashboard data is fetched before reveal so it never shows empty/zeroed placeholders. */
 async function boot(){
+  setState('loading');
+  const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),20000);
   try{
-    const m=await fetch('/api/me').then(r=>{if(!r.ok)throw new Error('Server returned '+r.status);return r.json()});
+    const r=await fetch('/api/me',{cache:'no-store',credentials:'same-origin',signal:ctl.signal});
+    if(!r.ok)throw new Error('Server returned '+r.status);
+    const m=await r.json();
     csrf=m.csrf;
     if(!m.user){showAuth();return}
-    $('#auth').hidden=true;$('#who').textContent=m.user.name;
+    $('#who').textContent=m.user.name;
     $('#feeds').textContent=(m.gsb?'Safe Browsing on':'Safe Browsing off')+' · '+(m.llm?'LLM assistant on':'Offline assistant');
     $('#botmode').textContent=m.llm?'Powered by Claude':'Running in offline knowledge mode';
-    await dash();
+    const data=await loadDash();
+    setState('authed');
+    renderDash(data);
   }catch(err){
     showAuth();
-    $('#aerr').textContent='Could not load the app: '+err.message+'. Check the server is running and refresh.';
-  }
+    if(err.status!==401)$('#aerr').textContent=err.name==='AbortError'?'The server took too long to respond. Refresh to try again.':'Could not load the app: '+err.message+'. Check the server is running and refresh.';
+  }finally{clearTimeout(to)}
 }
-boot();
+/* 'defer'red CDN scripts (Three.js, Chart.js) are guaranteed to have run by DOMContentLoaded */
+if(document.readyState==='loading')addEventListener('DOMContentLoaded',boot);else boot();
 </script></body></html>"""
 
 init_db()
